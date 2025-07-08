@@ -8,6 +8,10 @@
 (define-constant ERR_ALREADY_EXISTS (err u106))
 (define-constant ERR_INVALID_SCOPE (err u107))
 
+(define-constant ERR_TEMPLATE_NOT_FOUND (err u108))
+(define-constant ERR_TEMPLATE_ALREADY_EXISTS (err u109))
+(define-constant ERR_INVALID_TEMPLATE (err u110))
+
 (define-map patients
   { patient-id: principal }
   {
@@ -261,4 +265,97 @@
     )
     false
   )
+)
+
+(define-map consent-templates
+  { provider-id: principal, template-id: uint }
+  {
+    name: (string-ascii 100),
+    scope: (string-ascii 200),
+    purpose: (string-ascii 300),
+    data-types: (list 10 (string-ascii 50)),
+    default-duration: uint,
+    created-at: uint,
+    active: bool
+  }
+)
+
+(define-map template-counter
+  { provider-id: principal }
+  { count: uint }
+)
+
+(define-data-var total-templates uint u0)
+
+(define-public (create-consent-template 
+  (name (string-ascii 100))
+  (scope (string-ascii 200))
+  (purpose (string-ascii 300))
+  (data-types (list 10 (string-ascii 50)))
+  (default-duration uint)
+)
+  (let (
+    (provider-id tx-sender)
+    (current-count (default-to u0 (get count (map-get? template-counter { provider-id: provider-id }))))
+    (template-id (+ current-count u1))
+  )
+    (asserts! (is-some (map-get? healthcare-providers { provider-id: provider-id })) ERR_PROVIDER_NOT_FOUND)
+    (asserts! (> (len name) u0) ERR_INVALID_TEMPLATE)
+    (asserts! (> (len scope) u0) ERR_INVALID_TEMPLATE)
+    (asserts! (> default-duration u0) ERR_INVALID_TEMPLATE)
+    
+    (map-set consent-templates
+      { provider-id: provider-id, template-id: template-id }
+      {
+        name: name,
+        scope: scope,
+        purpose: purpose,
+        data-types: data-types,
+        default-duration: default-duration,
+        created-at: stacks-block-height,
+        active: true
+      }
+    )
+    (map-set template-counter { provider-id: provider-id } { count: template-id })
+    (var-set total-templates (+ (var-get total-templates) u1))
+    (ok template-id)
+  )
+)
+
+(define-public (grant-consent-from-template (provider-id principal) (template-id uint) (custom-duration (optional uint)))
+  (let (
+    (patient-id tx-sender)
+    (template-data (unwrap! (map-get? consent-templates { provider-id: provider-id, template-id: template-id }) ERR_TEMPLATE_NOT_FOUND))
+    (duration (default-to (get default-duration template-data) custom-duration))
+    (current-count (default-to u0 (get count (map-get? consent-counter { patient-id: patient-id }))))
+    (consent-id (+ current-count u1))
+  )
+    (asserts! (is-some (map-get? patients { patient-id: patient-id })) ERR_PATIENT_NOT_FOUND)
+    (asserts! (get active template-data) ERR_TEMPLATE_NOT_FOUND)
+    (asserts! (> duration u0) ERR_INVALID_EXPIRY)
+    
+    (map-set consent-records
+      { patient-id: patient-id, provider-id: provider-id, consent-id: consent-id }
+      {
+        scope: (get scope template-data),
+        granted-at: stacks-block-height,
+        expires-at: (+ stacks-block-height duration),
+        revoked: false,
+        revoked-at: none,
+        purpose: (get purpose template-data),
+        data-types: (get data-types template-data)
+      }
+    )
+    (map-set consent-counter { patient-id: patient-id } { count: consent-id })
+    (var-set total-consents (+ (var-get total-consents) u1))
+    (ok consent-id)
+  )
+)
+
+(define-read-only (get-template-details (provider-id principal) (template-id uint))
+  (map-get? consent-templates { provider-id: provider-id, template-id: template-id })
+)
+
+(define-read-only (get-provider-template-count (provider-id principal))
+  (default-to u0 (get count (map-get? template-counter { provider-id: provider-id })))
 )
