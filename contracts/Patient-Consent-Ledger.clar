@@ -12,6 +12,10 @@
 (define-constant ERR_TEMPLATE_ALREADY_EXISTS (err u109))
 (define-constant ERR_INVALID_TEMPLATE (err u110))
 
+(define-constant ERR_EMERGENCY_CONTACT_EXISTS (err u111))
+(define-constant ERR_EMERGENCY_CONTACT_NOT_FOUND (err u112))
+(define-constant ERR_EMERGENCY_ACCESS_EXPIRED (err u113))
+
 (define-map patients
   { patient-id: principal }
   {
@@ -358,4 +362,93 @@
 
 (define-read-only (get-provider-template-count (provider-id principal))
   (default-to u0 (get count (map-get? template-counter { provider-id: provider-id })))
+)
+
+
+(define-map emergency-contacts
+  { patient-id: principal, contact-address: principal }
+  {
+    contact-name: (string-ascii 100),
+    relationship: (string-ascii 50),
+    phone: (string-ascii 20),
+    authorized-data-types: (list 5 (string-ascii 50)),
+    registered-at: uint,
+    active: bool
+  }
+)
+
+(define-map emergency-access-log
+  { patient-id: principal, provider-id: principal, access-id: uint }
+  {
+    contact-address: principal,
+    accessed-at: uint,
+    data-accessed: (string-ascii 200),
+    justification: (string-ascii 300)
+  }
+)
+
+(define-map emergency-access-counter
+  { patient-id: principal }
+  { count: uint }
+)
+
+(define-public (register-emergency-contact 
+  (contact-address principal)
+  (contact-name (string-ascii 100))
+  (relationship (string-ascii 50))
+  (phone (string-ascii 20))
+  (authorized-data-types (list 5 (string-ascii 50)))
+)
+  (let ((patient-id tx-sender))
+    (asserts! (is-some (map-get? patients { patient-id: patient-id })) ERR_PATIENT_NOT_FOUND)
+    (asserts! (is-none (map-get? emergency-contacts { patient-id: patient-id, contact-address: contact-address })) ERR_EMERGENCY_CONTACT_EXISTS)
+    (map-set emergency-contacts
+      { patient-id: patient-id, contact-address: contact-address }
+      {
+        contact-name: contact-name,
+        relationship: relationship,
+        phone: phone,
+        authorized-data-types: authorized-data-types,
+        registered-at: stacks-block-height,
+        active: true
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (emergency-data-access 
+  (patient-id principal)
+  (contact-address principal)
+  (data-accessed (string-ascii 200))
+  (justification (string-ascii 300))
+)
+  (let (
+    (provider-id tx-sender)
+    (current-count (default-to u0 (get count (map-get? emergency-access-counter { patient-id: patient-id }))))
+    (access-id (+ current-count u1))
+  )
+    (asserts! (is-some (map-get? healthcare-providers { provider-id: provider-id })) ERR_PROVIDER_NOT_FOUND)
+    (asserts! (is-provider-verified provider-id) ERR_UNAUTHORIZED)
+    (asserts! (is-some (map-get? emergency-contacts { patient-id: patient-id, contact-address: contact-address })) ERR_EMERGENCY_CONTACT_NOT_FOUND)
+    (map-set emergency-access-log
+      { patient-id: patient-id, provider-id: provider-id, access-id: access-id }
+      {
+        contact-address: contact-address,
+        accessed-at: stacks-block-height,
+        data-accessed: data-accessed,
+        justification: justification
+      }
+    )
+    (map-set emergency-access-counter { patient-id: patient-id } { count: access-id })
+    (ok access-id)
+  )
+)
+
+(define-read-only (get-emergency-contact (patient-id principal) (contact-address principal))
+  (map-get? emergency-contacts { patient-id: patient-id, contact-address: contact-address })
+)
+
+(define-read-only (get-emergency-access-log (patient-id principal) (provider-id principal) (access-id uint))
+  (map-get? emergency-access-log { patient-id: patient-id, provider-id: provider-id, access-id: access-id })
 )
