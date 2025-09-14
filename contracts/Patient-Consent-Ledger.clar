@@ -16,6 +16,9 @@
 (define-constant ERR_EMERGENCY_CONTACT_NOT_FOUND (err u112))
 (define-constant ERR_EMERGENCY_ACCESS_EXPIRED (err u113))
 
+(define-constant ERR_RATE_LIMIT_EXCEEDED (err u114))
+(define-constant ERR_RATE_LIMIT_NOT_FOUND (err u115))
+
 (define-map patients
   { patient-id: principal }
   {
@@ -451,4 +454,135 @@
 
 (define-read-only (get-emergency-access-log (patient-id principal) (provider-id principal) (access-id uint))
   (map-get? emergency-access-log { patient-id: patient-id, provider-id: provider-id, access-id: access-id })
+)
+
+
+(define-map provider-rate-limits
+  { provider-id: principal }
+  {
+    max-accesses-per-period: uint,
+    period-blocks: uint,
+    set-at: uint,
+    active: bool
+  }
+)
+
+(define-map consent-access-log
+  { patient-id: principal, provider-id: principal, consent-id: uint, period-start: uint }
+  {
+    access-count: uint,
+    last-access: uint,
+    first-access: uint
+  }
+)
+
+(define-data-var default-rate-limit uint u100)
+(define-data-var default-period-blocks uint u144)
+
+(define-public (set-provider-rate-limit 
+  (provider-id principal) 
+  (max-accesses uint) 
+  (period-blocks uint)
+)
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (asserts! (is-some (map-get? healthcare-providers { provider-id: provider-id })) ERR_PROVIDER_NOT_FOUND)
+    (asserts! (> max-accesses u0) ERR_INVALID_SCOPE)
+    (asserts! (> period-blocks u0) ERR_INVALID_SCOPE)
+    (map-set provider-rate-limits
+      { provider-id: provider-id }
+      {
+        max-accesses-per-period: max-accesses,
+        period-blocks: period-blocks,
+        set-at: stacks-block-height,
+        active: true
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (track-consent-access (patient-id principal) (provider-id principal) (consent-id uint))
+  (let (
+    (current-block stacks-block-height)
+    (rate-limit-data (map-get? provider-rate-limits { provider-id: provider-id }))
+    (period-blocks (match rate-limit-data 
+      limit-info (get period-blocks limit-info)
+      (var-get default-period-blocks)))
+    (max-accesses (match rate-limit-data
+      limit-info (get max-accesses-per-period limit-info)
+      (var-get default-rate-limit)))
+    (period-start (- current-block (mod current-block period-blocks)))
+    (access-key { patient-id: patient-id, provider-id: provider-id, consent-id: consent-id, period-start: period-start })
+    (existing-access (map-get? consent-access-log access-key))
+  )
+    (asserts! (is-some (map-get? healthcare-providers { provider-id: provider-id })) ERR_PROVIDER_NOT_FOUND)
+    (match existing-access
+      access-data
+      (let ((new-count (+ (get access-count access-data) u1)))
+        (asserts! (<= new-count max-accesses) ERR_RATE_LIMIT_EXCEEDED)
+        (map-set consent-access-log access-key
+          (merge access-data {
+            access-count: new-count,
+            last-access: current-block
+          })
+        )
+      )
+      (map-set consent-access-log access-key
+        {
+          access-count: u1,
+          last-access: current-block,
+          first-access: current-block
+        }
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-access-analytics (patient-id principal) (provider-id principal) (consent-id uint))
+  (let (
+    (current-block stacks-block-height)
+    (rate-limit-data (map-get? provider-rate-limits { provider-id: provider-id }))
+    (period-blocks (match rate-limit-data 
+      limit-info (get period-blocks limit-info)
+      (var-get default-period-blocks)))
+    (period-start (- current-block (mod current-block period-blocks)))
+    (access-key { patient-id: patient-id, provider-id: provider-id, consent-id: consent-id, period-start: period-start })
+  )
+    (match (map-get? consent-access-log access-key)
+      access-data (ok access-data)
+      (ok { access-count: u0, last-access: u0, first-access: u0 })
+    )
+  )
+)
+
+(define-read-only (get-provider-rate-limit (provider-id principal))
+  (map-get? provider-rate-limits { provider-id: provider-id })
+)
+
+(define-read-only (check-rate-limit-status (patient-id principal) (provider-id principal) (consent-id uint))
+  (let (
+    (current-block stacks-block-height)
+    (rate-limit-data (map-get? provider-rate-limits { provider-id: provider-id }))
+    (period-blocks (match rate-limit-data 
+      limit-info (get period-blocks limit-info)
+      (var-get default-period-blocks)))
+    (max-accesses (match rate-limit-data
+      limit-info (get max-accesses-per-period limit-info)
+      (var-get default-rate-limit)))
+    (period-start (- current-block (mod current-block period-blocks)))
+    (access-key { patient-id: patient-id, provider-id: provider-id, consent-id: consent-id, period-start: period-start })
+    (current-count (match (map-get? consent-access-log access-key)
+      access-data (get access-count access-data)
+      u0))
+  )
+    (ok {
+      current-accesses: current-count,
+      max-accesses: max-accesses,
+      remaining-accesses: (if (>= current-count max-accesses) u0 (- max-accesses current-count)),
+      period-end-block: (+ period-start period-blocks),
+      rate-limited: (>= current-count max-accesses)
+    })
+  )
 )
