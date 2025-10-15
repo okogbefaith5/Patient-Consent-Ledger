@@ -16,6 +16,11 @@
 (define-constant ERR_EMERGENCY_CONTACT_NOT_FOUND (err u112))
 (define-constant ERR_EMERGENCY_ACCESS_EXPIRED (err u113))
 
+(define-constant ERR_DELEGATE_NOT_FOUND (err u116))
+(define-constant ERR_DELEGATE_ALREADY_EXISTS (err u117))
+(define-constant ERR_INSUFFICIENT_APPROVALS (err u118))
+(define-constant ERR_PENDING_CONSENT_NOT_FOUND (err u119))
+
 (define-constant ERR_RATE_LIMIT_EXCEEDED (err u114))
 (define-constant ERR_RATE_LIMIT_NOT_FOUND (err u115))
 
@@ -585,4 +590,176 @@
       rate-limited: (>= current-count max-accesses)
     })
   )
+)
+
+
+(define-map consent-delegates
+  { patient-id: principal, delegate-address: principal }
+  {
+    delegate-name: (string-ascii 100),
+    relationship: (string-ascii 50),
+    authorized-at: uint,
+    min-approvals-required: uint,
+    active: bool
+  }
+)
+
+(define-map pending-consents
+  { patient-id: principal, pending-id: uint }
+  {
+    provider-id: principal,
+    scope: (string-ascii 200),
+    expires-in-blocks: uint,
+    purpose: (string-ascii 300),
+    data-types: (list 10 (string-ascii 50)),
+    created-by: principal,
+    created-at: uint,
+    approval-count: uint,
+    min-approvals: uint,
+    finalized: bool
+  }
+)
+
+(define-map delegate-approval-log
+  { patient-id: principal, pending-id: uint, delegate-address: principal }
+  {
+    approved: bool,
+    approved-at: uint
+  }
+)
+
+(define-map pending-consent-counter
+  { patient-id: principal }
+  { count: uint }
+)
+
+(define-public (authorize-delegate 
+  (delegate-address principal)
+  (delegate-name (string-ascii 100))
+  (relationship (string-ascii 50))
+  (min-approvals-required uint)
+)
+  (let ((patient-id tx-sender))
+    (asserts! (is-some (map-get? patients { patient-id: patient-id })) ERR_PATIENT_NOT_FOUND)
+    (asserts! (is-none (map-get? consent-delegates { patient-id: patient-id, delegate-address: delegate-address })) ERR_DELEGATE_ALREADY_EXISTS)
+    (asserts! (> min-approvals-required u0) ERR_INVALID_SCOPE)
+    (map-set consent-delegates
+      { patient-id: patient-id, delegate-address: delegate-address }
+      {
+        delegate-name: delegate-name,
+        relationship: relationship,
+        authorized-at: stacks-block-height,
+        min-approvals-required: min-approvals-required,
+        active: true
+      }
+    )
+    (map-set pending-consent-counter { patient-id: patient-id } { count: u0 })
+    (ok true)
+  )
+)
+
+(define-public (propose-consent-on-behalf
+  (patient-id principal)
+  (provider-id principal)
+  (scope (string-ascii 200))
+  (expires-in-blocks uint)
+  (purpose (string-ascii 300))
+  (data-types (list 10 (string-ascii 50)))
+)
+  (let (
+    (delegate-address tx-sender)
+    (delegate-data (unwrap! (map-get? consent-delegates { patient-id: patient-id, delegate-address: delegate-address }) ERR_DELEGATE_NOT_FOUND))
+    (current-count (default-to u0 (get count (map-get? pending-consent-counter { patient-id: patient-id }))))
+    (pending-id (+ current-count u1))
+    (min-approvals (get min-approvals-required delegate-data))
+  )
+    (asserts! (get active delegate-data) ERR_UNAUTHORIZED)
+    (asserts! (is-some (map-get? patients { patient-id: patient-id })) ERR_PATIENT_NOT_FOUND)
+    (asserts! (is-some (map-get? healthcare-providers { provider-id: provider-id })) ERR_PROVIDER_NOT_FOUND)
+    (map-set pending-consents
+      { patient-id: patient-id, pending-id: pending-id }
+      {
+        provider-id: provider-id,
+        scope: scope,
+        expires-in-blocks: expires-in-blocks,
+        purpose: purpose,
+        data-types: data-types,
+        created-by: delegate-address,
+        created-at: stacks-block-height,
+        approval-count: u1,
+        min-approvals: min-approvals,
+        finalized: false
+      }
+    )
+    (map-set delegate-approval-log
+      { patient-id: patient-id, pending-id: pending-id, delegate-address: delegate-address }
+      { approved: true, approved-at: stacks-block-height }
+    )
+    (map-set pending-consent-counter { patient-id: patient-id } { count: pending-id })
+    (if (is-eq min-approvals u1)
+      (finalize-delegated-consent patient-id pending-id)
+      (ok pending-id)
+    )
+  )
+)
+
+(define-public (approve-pending-consent (patient-id principal) (pending-id uint))
+  (let (
+    (delegate-address tx-sender)
+    (pending-data (unwrap! (map-get? pending-consents { patient-id: patient-id, pending-id: pending-id }) ERR_PENDING_CONSENT_NOT_FOUND))
+    (delegate-data (unwrap! (map-get? consent-delegates { patient-id: patient-id, delegate-address: delegate-address }) ERR_DELEGATE_NOT_FOUND))
+    (new-approval-count (+ (get approval-count pending-data) u1))
+  )
+    (asserts! (get active delegate-data) ERR_UNAUTHORIZED)
+    (asserts! (not (get finalized pending-data)) ERR_CONSENT_NOT_FOUND)
+    (asserts! (is-none (map-get? delegate-approval-log { patient-id: patient-id, pending-id: pending-id, delegate-address: delegate-address })) ERR_ALREADY_EXISTS)
+    (map-set delegate-approval-log
+      { patient-id: patient-id, pending-id: pending-id, delegate-address: delegate-address }
+      { approved: true, approved-at: stacks-block-height }
+    )
+    (map-set pending-consents
+      { patient-id: patient-id, pending-id: pending-id }
+      (merge pending-data { approval-count: new-approval-count })
+    )
+    (if (>= new-approval-count (get min-approvals pending-data))
+      (finalize-delegated-consent patient-id pending-id)
+      (ok pending-id)
+    )
+  )
+)
+
+(define-private (finalize-delegated-consent (patient-id principal) (pending-id uint))
+  (let (
+    (pending-data (unwrap! (map-get? pending-consents { patient-id: patient-id, pending-id: pending-id }) ERR_PENDING_CONSENT_NOT_FOUND))
+    (current-count (default-to u0 (get count (map-get? consent-counter { patient-id: patient-id }))))
+    (consent-id (+ current-count u1))
+  )
+    (map-set consent-records
+      { patient-id: patient-id, provider-id: (get provider-id pending-data), consent-id: consent-id }
+      {
+        scope: (get scope pending-data),
+        granted-at: stacks-block-height,
+        expires-at: (+ stacks-block-height (get expires-in-blocks pending-data)),
+        revoked: false,
+        revoked-at: none,
+        purpose: (get purpose pending-data),
+        data-types: (get data-types pending-data)
+      }
+    )
+    (map-set consent-counter { patient-id: patient-id } { count: consent-id })
+    (map-set pending-consents
+      { patient-id: patient-id, pending-id: pending-id }
+      (merge pending-data { finalized: true })
+    )
+    (var-set total-consents (+ (var-get total-consents) u1))
+    (ok consent-id)
+  )
+)
+
+(define-read-only (get-delegate-info (patient-id principal) (delegate-address principal))
+  (map-get? consent-delegates { patient-id: patient-id, delegate-address: delegate-address })
+)
+
+(define-read-only (get-pending-consent (patient-id principal) (pending-id uint))
+  (map-get? pending-consents { patient-id: patient-id, pending-id: pending-id })
 )
