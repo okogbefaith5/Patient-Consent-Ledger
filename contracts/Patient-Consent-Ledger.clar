@@ -24,6 +24,9 @@
 (define-constant ERR_RATE_LIMIT_EXCEEDED (err u114))
 (define-constant ERR_RATE_LIMIT_NOT_FOUND (err u115))
 
+(define-constant ERR_CONSENT_NOT_ELIGIBLE (err u120))
+(define-constant ERR_AUTO_RENEWAL_DISABLED (err u121))
+
 (define-map patients
   { patient-id: principal }
   {
@@ -762,4 +765,126 @@
 
 (define-read-only (get-pending-consent (patient-id principal) (pending-id uint))
   (map-get? pending-consents { patient-id: patient-id, pending-id: pending-id })
+)
+
+(define-map consent-renewals
+  { patient-id: principal, provider-id: principal, consent-id: uint, renewal-id: uint }
+  {
+    renewed-at: uint,
+    previous-expiry: uint,
+    new-expiry: uint,
+    renewed-by: principal
+  }
+)
+
+(define-map renewal-counter
+  { patient-id: principal, provider-id: principal, consent-id: uint }
+  { count: uint }
+)
+
+(define-map auto-renewal-preferences
+  { patient-id: principal, provider-id: principal, consent-id: uint }
+  {
+    auto-renew-enabled: bool,
+    renewal-duration: uint,
+    max-renewals: uint,
+    renewals-executed: uint,
+    set-at: uint
+  }
+)
+
+(define-public (renew-consent (provider-id principal) (consent-id uint) (new-duration uint))
+  (let (
+    (patient-id tx-sender)
+    (consent-data (unwrap! (map-get? consent-records { patient-id: patient-id, provider-id: provider-id, consent-id: consent-id }) ERR_CONSENT_NOT_FOUND))
+    (current-renewal-count (default-to u0 (get count (map-get? renewal-counter { patient-id: patient-id, provider-id: provider-id, consent-id: consent-id }))))
+    (renewal-id (+ current-renewal-count u1))
+    (previous-expiry (get expires-at consent-data))
+    (new-expiry (+ stacks-block-height new-duration))
+  )
+    (asserts! (not (get revoked consent-data)) ERR_CONSENT_NOT_FOUND)
+    (asserts! (> new-duration u0) ERR_INVALID_EXPIRY)
+    (map-set consent-records
+      { patient-id: patient-id, provider-id: provider-id, consent-id: consent-id }
+      (merge consent-data { expires-at: new-expiry })
+    )
+    (map-set consent-renewals
+      { patient-id: patient-id, provider-id: provider-id, consent-id: consent-id, renewal-id: renewal-id }
+      {
+        renewed-at: stacks-block-height,
+        previous-expiry: previous-expiry,
+        new-expiry: new-expiry,
+        renewed-by: patient-id
+      }
+    )
+    (map-set renewal-counter { patient-id: patient-id, provider-id: provider-id, consent-id: consent-id } { count: renewal-id })
+    (ok renewal-id)
+  )
+)
+
+(define-public (set-auto-renewal-preference (provider-id principal) (consent-id uint) (enabled bool) (duration uint) (max-renewals uint))
+  (let ((patient-id tx-sender))
+    (asserts! (is-some (map-get? consent-records { patient-id: patient-id, provider-id: provider-id, consent-id: consent-id })) ERR_CONSENT_NOT_FOUND)
+    (asserts! (or (not enabled) (> duration u0)) ERR_INVALID_EXPIRY)
+    (map-set auto-renewal-preferences
+      { patient-id: patient-id, provider-id: provider-id, consent-id: consent-id }
+      {
+        auto-renew-enabled: enabled,
+        renewal-duration: duration,
+        max-renewals: max-renewals,
+        renewals-executed: u0,
+        set-at: stacks-block-height
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (execute-auto-renewal (patient-id principal) (provider-id principal) (consent-id uint))
+  (let (
+    (consent-data (unwrap! (map-get? consent-records { patient-id: patient-id, provider-id: provider-id, consent-id: consent-id }) ERR_CONSENT_NOT_FOUND))
+    (auto-pref (unwrap! (map-get? auto-renewal-preferences { patient-id: patient-id, provider-id: provider-id, consent-id: consent-id }) ERR_AUTO_RENEWAL_DISABLED))
+    (current-renewal-count (default-to u0 (get count (map-get? renewal-counter { patient-id: patient-id, provider-id: provider-id, consent-id: consent-id }))))
+    (renewal-id (+ current-renewal-count u1))
+    (renewals-done (get renewals-executed auto-pref))
+  )
+    (asserts! (get auto-renew-enabled auto-pref) ERR_AUTO_RENEWAL_DISABLED)
+    (asserts! (< renewals-done (get max-renewals auto-pref)) ERR_CONSENT_NOT_ELIGIBLE)
+    (asserts! (not (get revoked consent-data)) ERR_CONSENT_NOT_FOUND)
+    (asserts! (>= stacks-block-height (get expires-at consent-data)) ERR_CONSENT_NOT_ELIGIBLE)
+    (map-set consent-records
+      { patient-id: patient-id, provider-id: provider-id, consent-id: consent-id }
+      (merge consent-data { expires-at: (+ stacks-block-height (get renewal-duration auto-pref)) })
+    )
+    (map-set consent-renewals
+      { patient-id: patient-id, provider-id: provider-id, consent-id: consent-id, renewal-id: renewal-id }
+      {
+        renewed-at: stacks-block-height,
+        previous-expiry: (get expires-at consent-data),
+        new-expiry: (+ stacks-block-height (get renewal-duration auto-pref)),
+        renewed-by: tx-sender
+      }
+    )
+    (map-set auto-renewal-preferences
+      { patient-id: patient-id, provider-id: provider-id, consent-id: consent-id }
+      (merge auto-pref { renewals-executed: (+ renewals-done u1) })
+    )
+    (map-set renewal-counter { patient-id: patient-id, provider-id: provider-id, consent-id: consent-id } { count: renewal-id })
+    (ok renewal-id)
+  )
+)
+
+(define-read-only (get-renewal-history (patient-id principal) (provider-id principal) (consent-id uint) (renewal-id uint))
+  (map-get? consent-renewals { patient-id: patient-id, provider-id: provider-id, consent-id: consent-id, renewal-id: renewal-id })
+)
+
+(define-read-only (get-auto-renewal-preference (patient-id principal) (provider-id principal) (consent-id uint))
+  (map-get? auto-renewal-preferences { patient-id: patient-id, provider-id: provider-id, consent-id: consent-id })
+)
+
+(define-read-only (is-eligible-for-renewal (patient-id principal) (provider-id principal) (consent-id uint))
+  (match (map-get? consent-records { patient-id: patient-id, provider-id: provider-id, consent-id: consent-id })
+    consent-data (ok (not (get revoked consent-data)))
+    ERR_CONSENT_NOT_FOUND
+  )
 )
